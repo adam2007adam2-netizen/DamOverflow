@@ -1,0 +1,12 @@
+fastapi
+uvicorn[standard]
+websockets
+python-multipart
+pydantic
+pydantic-settings
+numpy
+pandas
+scikit-learn
+torch
+python-dateutil
+httpx

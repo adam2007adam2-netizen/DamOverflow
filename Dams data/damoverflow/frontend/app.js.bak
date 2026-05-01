@@ -1,0 +1,732 @@
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { createRoot } from 'react-dom/client';
+import { html } from 'htm/react';
+
+// ==========================================
+// STORE (Mock Zustand for single file)
+// ==========================================
+const createStore = () => {
+  let state = {
+    sensors: [],
+    systemStatus: 'healthy',
+    activeAlerts: 0,
+    latestAlerts: [],
+    damLevelData: null,
+    floodData: null,
+    alertConfig: null,
+    theme: 'dark',
+    activeTab: 'dashboard'
+  };
+  const listeners = new Set();
+  
+  return {
+    getState: () => state,
+    setState: (fn) => {
+      state = typeof fn === 'function' ? fn(state) : { ...state, ...fn };
+      listeners.forEach(l => l(state));
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    }
+  };
+};
+const store = createStore();
+const useStore = (selector = state => state) => {
+  const [state, setState] = useState(selector(store.getState()));
+  useEffect(() => store.subscribe((s) => setState(selector(s))), [selector]);
+  return state;
+};
+
+// ==========================================
+// API CLIENT
+// ==========================================
+const API_BASE = 'http://localhost:8000/api';
+const api = {
+  fetchDamPredictions: async () => {
+    try {
+      const res = await fetch(`${API_BASE}/predictions/dam-level`);
+      if (!res.ok) throw new Error("Failed");
+      const data = await res.json();
+      store.setState(s => ({ ...s, damLevelData: data }));
+      return data;
+    } catch (e) { console.error(e); return null; }
+  },
+  fetchFloodPredictions: async () => {
+    try {
+      const res = await fetch(`${API_BASE}/predictions/flood`);
+      if (!res.ok) throw new Error("Failed");
+      const data = await res.json();
+      store.setState(s => ({ ...s, floodData: data }));
+      return data;
+    } catch (e) { console.error(e); return null; }
+  },
+  ackAlert: async (id) => {
+    try {
+      await fetch(`${API_BASE}/alerts/acknowledge`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ alert_id: id })
+      });
+    } catch (e) { console.error(e); }
+  }
+};
+
+// ==========================================
+// WEBSOCKET HOOK
+// ==========================================
+const useWebSocket = () => {
+  const [isConnected, setIsConnected] = useState(false);
+  
+  useEffect(() => {
+    let ws;
+    let reconnectTimer;
+    
+    const connect = () => {
+      ws = new WebSocket('ws://localhost:8000/ws/sensors');
+      
+      ws.onopen = () => {
+        setIsConnected(true);
+        console.log('WS Connected');
+      };
+      
+      ws.onmessage = (event) => {
+        try {
+          const data = JSON.parse(event.data);
+          if (data.type === 'sensor_update') {
+            store.setState(s => ({
+              ...s,
+              sensors: data.payload.sensors,
+              systemStatus: data.payload.system_status,
+              activeAlerts: data.payload.active_alerts,
+              latestAlerts: data.payload.latest_alerts
+            }));
+          }
+        } catch (e) {
+          console.error('WS Parse Error', e);
+        }
+      };
+      
+      ws.onclose = () => {
+        setIsConnected(false);
+        console.log('WS Disconnected. Reconnecting in 3s...');
+        reconnectTimer = setTimeout(connect, 3000);
+      };
+    };
+    
+    connect();
+    
+    return () => {
+      clearTimeout(reconnectTimer);
+      if (ws) ws.close();
+    };
+  }, []);
+  
+  return isConnected;
+};
+
+// ==========================================
+// COMPONENTS
+// ==========================================
+
+const Sidebar = ({ activeTab, setTab }) => {
+  const activeAlerts = useStore(s => s.activeAlerts);
+  
+  const navs = [
+    { id: 'dashboard', icon: 'fa-table-columns', label: 'Dashboard' },
+    { id: 'dam', icon: 'fa-water', label: 'Dam Prediction' },
+    { id: 'flood', icon: 'fa-cloud-showers-water', label: 'Flood Risk' },
+    { id: 'alerts', icon: 'fa-bell', label: 'Alerts', badge: activeAlerts > 0 },
+    { id: 'settings', icon: 'fa-gear', label: 'Settings' }
+  ];
+
+  return html`
+    <div className="sidebar">
+      <div className="sidebar-logo">
+        <img src="/assets/logo.jpeg" alt="Logo" />
+      </div>
+      
+      ${navs.map(nav => html`
+        <div 
+          key=${nav.id}
+          className=${`nav-item ${activeTab === nav.id ? 'active' : ''}`}
+          onClick=${() => setTab(nav.id)}
+        >
+          <i className=${`fa-solid ${nav.icon}`}></i>
+          ${nav.badge && html`<span className="badge"></span>`}
+          <div className="nav-tooltip">${nav.label}</div>
+        </div>
+      `)}
+      
+      <div className="sidebar-spacer"></div>
+      
+      <div className="nav-item">
+        <i className="fa-solid fa-arrow-right-from-bracket"></i>
+        <div className="nav-tooltip">Logout</div>
+      </div>
+    </div>
+  `;
+};
+
+const Topbar = ({ isConnected }) => {
+  const systemStatus = useStore(s => s.systemStatus);
+  const theme = useStore(s => s.theme);
+  
+  const toggleTheme = () => {
+    const newTheme = theme === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', newTheme);
+    store.setState(s => ({ ...s, theme: newTheme }));
+  };
+
+  return html`
+    <div className="topbar">
+      <div className="topbar-title">
+        <h1>DamOverflow</h1>
+        <p style=${{fontStyle: 'italic', color: 'var(--accent)', fontWeight: '600'}}>Deep learning influence prevents deep submergence !</p>
+        <p style=${{fontSize: '11px', color: 'var(--text-muted)'}}>Mobilising agents, Humans & artificial to watch over your safety…and the one of your most valuable assests</p>
+      </div>
+      
+      <div className="topbar-actions">
+        <div className=${`status-pill ${systemStatus}`}>
+          <div className="status-dot"></div>
+          ${systemStatus.toUpperCase()}
+        </div>
+        
+        <div className="refresh-indicator">
+          <div className=${`ws-dot ${isConnected ? 'connected' : 'disconnected'}`}></div>
+          ${isConnected ? 'Live' : 'Reconnecting...'}
+        </div>
+        
+        <div className="role-badge">Admin</div>
+        
+        <button className="icon-btn" onClick=${toggleTheme}>
+          <i className=${`fa-solid ${theme === 'dark' ? 'fa-sun' : 'fa-moon'}`}></i>
+        </button>
+        
+        <button className="icon-btn">
+          <i className="fa-regular fa-bell"></i>
+          <span className="badge">3</span>
+        </button>
+      </div>
+    </div>
+  `;
+};
+
+const SensorSparkline = ({ data, color, yMin, yMax }) => {
+  const canvasRef = useRef(null);
+  const chartRef = useRef(null);
+
+  useEffect(() => {
+    if (!canvasRef.current) return;
+    
+    if (chartRef.current) {
+      chartRef.current.data.labels = data.map(d => d.timestamp);
+      chartRef.current.data.datasets[0].data = data.map(d => d.value);
+      chartRef.current.update('none');
+    } else {
+      const ctx = canvasRef.current.getContext('2d');
+      chartRef.current = new Chart(ctx, {
+        type: 'line',
+        data: {
+          labels: data.map(d => d.timestamp),
+          datasets: [{
+            data: data.map(d => d.value),
+            borderColor: color,
+            borderWidth: 2,
+            tension: 0.3,
+            pointRadius: 0
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          animation: false,
+          plugins: { legend: { display: false }, tooltip: { enabled: false } },
+          scales: {
+            x: { display: false },
+            y: { display: false, min: yMin, max: yMax }
+          }
+        }
+      });
+    }
+  }, [data, color, yMin, yMax]);
+
+  return html`<canvas ref=${canvasRef}></canvas>`;
+};
+
+const SensorPanel = () => {
+  const sensors = useStore(s => s.sensors);
+  
+  if (!sensors.length) {
+    return html`
+      <div className="sensor-panel">
+        ${[1,2,3,4,5].map(i => html`<div key=${i} className="sensor-card skeleton" style=${{height: '110px'}}></div>`)}
+      </div>
+    `;
+  }
+  
+  return html`
+    <div className="sensor-panel">
+      ${sensors.map(s => {
+        let color = '#22c55e';
+        if (s.status === 'warning') color = '#f59e0b';
+        if (s.status === 'out_of_service') color = '#ef4444';
+        
+        return html`
+          <div key=${s.id} className=${`sensor-card ${s.status}`}>
+            <div className="sensor-header">
+              <div className="sensor-name">${s.name}</div>
+              <div className=${`status-badge ${s.status}`}>
+                <div className="dot"></div>
+                ${s.status.replace('_', ' ').toUpperCase()}
+              </div>
+            </div>
+            <div className="sensor-value">${s.current_value.toFixed(1)} <span className="sensor-unit">${s.unit}</span></div>
+            <div className="sensor-chart">
+              <${SensorSparkline} 
+                data=${s.history} 
+                color=${color} 
+                yMin=${s.min_value} 
+                yMax=${s.max_value} 
+              />
+            </div>
+          </div>
+        `
+      })}
+    </div>
+  `;
+};
+
+const RegionMap = () => {
+  const mapRef = useRef(null);
+  const containerRef = useRef(null);
+
+  useEffect(() => {
+    if (!containerRef.current || mapRef.current) return;
+    
+    const map = L.map(containerRef.current).setView([35.15, -5.95], 11);
+    
+    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+      attribution: '&copy; OpenStreetMap &copy; CARTO'
+    }).addTo(map);
+
+    // Add dams
+    const dams = [
+      { name: "Oued El Makhazine", coords: [35.08, -5.92], color: "#ef4444" },
+      { name: "Leksar Lekbir", coords: [35.15, -5.95], color: "#f59e0b" },
+      { name: "Larache Dam", coords: [35.19, -6.15], color: "#22c55e" }
+    ];
+
+    dams.forEach(dam => {
+      const circle = L.circleMarker(dam.coords, {
+        radius: 8,
+        fillColor: dam.color,
+        color: "#fff",
+        weight: 2,
+        opacity: 1,
+        fillOpacity: 0.8
+      }).addTo(map);
+      
+      circle.bindPopup(`<b>${dam.name}</b><br>Monitoring active`);
+    });
+
+    mapRef.current = map;
+    
+    return () => {
+      if (mapRef.current) {
+        mapRef.current.remove();
+        mapRef.current = null;
+      }
+    };
+  }, []);
+
+  return html`
+    <div className="card map-card">
+      <div className="map-header">
+        <h3 style=${{fontSize: '14px', fontWeight: 600}}>Larache Region Map</h3>
+        <button className="btn btn-outline" style=${{padding: '4px 8px', fontSize: '11px'}}>View Full</button>
+      </div>
+      <div id="region-map" ref=${containerRef}></div>
+    </div>
+  `;
+};
+
+const DamLevelChart = () => {
+  const damLevelData = useStore(s => s.damLevelData);
+  const canvasRef = useRef(null);
+  const chartRef = useRef(null);
+
+  useEffect(() => {
+    api.fetchDamPredictions();
+  }, []);
+
+  useEffect(() => {
+    if (!canvasRef.current || !damLevelData) return;
+    
+    const { historical, forecast, total_capacity_mcm } = damLevelData;
+    const thresholdVal = total_capacity_mcm * 0.7;
+
+    const labels = [
+      ...historical.map(d => d.date.split('-').slice(1).join('-')),
+      ...forecast.map(d => d.date.split('-').slice(1).join('-'))
+    ];
+    
+    const histData = [
+      ...historical.map(d => d.value),
+      ...Array(forecast.length).fill(null)
+    ];
+    
+    // Connect historical to forecast
+    const forecastData = [
+      ...Array(historical.length - 1).fill(null),
+      historical[historical.length - 1].value,
+      ...forecast.map(d => d.predicted_level)
+    ];
+
+    if (chartRef.current) {
+      chartRef.current.destroy();
+    }
+
+    const ctx = canvasRef.current.getContext('2d');
+    chartRef.current = new Chart(ctx, {
+      type: 'line',
+      data: {
+        labels,
+        datasets: [
+          {
+            label: 'Historical',
+            data: histData,
+            borderColor: '#3b82f6',
+            borderWidth: 2,
+            tension: 0.1,
+            pointRadius: 0
+          },
+          {
+            label: 'TFT Forecast (7-day)',
+            data: forecastData,
+            borderColor: '#ef4444',
+            borderWidth: 2,
+            borderDash: [5, 5],
+            tension: 0.1,
+            pointRadius: 3,
+            pointBackgroundColor: '#ef4444'
+          },
+          {
+            label: '70% Threshold Alert',
+            data: Array(labels.length).fill(thresholdVal),
+            borderColor: 'rgba(245, 158, 11, 0.5)',
+            borderWidth: 1,
+            borderDash: [2, 2],
+            pointRadius: 0,
+            fill: false
+          }
+        ]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: { display: false }
+        },
+        scales: {
+          y: { 
+            grid: { color: 'rgba(255,255,255,0.05)' },
+            title: { display: true, text: 'Water Level (m)' }
+          },
+          x: { 
+            grid: { display: false },
+            ticks: { maxTicksLimit: 10 }
+          }
+        }
+      }
+    });
+
+  }, [damLevelData]);
+
+  if (!damLevelData) {
+    return html`
+      <div className="card chart-card">
+        <div className="loading"><div className="spinner"></div></div>
+      </div>
+    `;
+  }
+
+  return html`
+    <div className="card chart-card">
+      <div className="page-header" style=${{marginBottom: '10px'}}>
+        <div>
+          <h3 style=${{fontSize: '16px', fontWeight: 600}}>${damLevelData.dam_name} Prediction</h3>
+          <p style=${{fontSize: '12px', color: 'var(--text-muted)'}}>Powered by Temporal Fusion Transformer</p>
+        </div>
+        <div className=${`status-pill ${damLevelData.risk_level === 'critical' ? 'critical' : 'healthy'}`}>
+          Risk: ${damLevelData.risk_level.toUpperCase()}
+        </div>
+      </div>
+      
+      <div className="chart-legend">
+        <div className="legend-item"><div className="legend-dot" style=${{background: '#3b82f6'}}></div>Historical</div>
+        <div className="legend-item"><div className="legend-dot" style=${{background: '#ef4444'}}></div>7-Day Forecast</div>
+        <div className="legend-item"><div className="legend-dot" style=${{background: '#f59e0b'}}></div>Threshold</div>
+      </div>
+      
+      <div className="chart-wrap">
+        <canvas ref=${canvasRef}></canvas>
+      </div>
+    </div>
+  `;
+};
+
+const RightPanel = () => {
+  const damLevelData = useStore(s => s.damLevelData);
+  const latestAlerts = useStore(s => s.latestAlerts);
+
+  return html`
+    <div className="right-panel">
+      ${damLevelData && html`
+        <div className="card">
+          <div className="card-title">Forecast Summary</div>
+          <div style=${{display: 'flex', flexDirection: 'column', gap: '14px'}}>
+            <div>
+              <div style=${{fontSize: '12px', color: 'var(--text-muted)'}}>Peak Prediction</div>
+              <div style=${{fontSize: '24px', fontWeight: 800}}>
+                ${Math.max(...damLevelData.forecast.map(f => f.predicted_level)).toFixed(1)}m
+              </div>
+              <div className="metric-change up">
+                <i className="fa-solid fa-arrow-trend-up"></i>
+                +${damLevelData.trend.toFixed(1)}m over 7 days
+              </div>
+            </div>
+            
+            <div>
+              <div style=${{fontSize: '12px', color: 'var(--text-muted)'}}>Current Capacity</div>
+              <div style=${{display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end'}}>
+                <div style=${{fontSize: '20px', fontWeight: 700}}>${damLevelData.current_capacity_pct}%</div>
+                <div style=${{fontSize: '11px', color: 'var(--text-muted)'}}>Max: ${damLevelData.total_capacity_mcm} MCM</div>
+              </div>
+              <div className="capacity-bar">
+                <div className=${`capacity-fill ${damLevelData.current_capacity_pct > 70 ? 'danger' : 'safe'}`} style=${{width: `${damLevelData.current_capacity_pct}%`}}></div>
+              </div>
+            </div>
+          </div>
+          
+          <button className="btn btn-primary" style=${{width: '100%', marginTop: '16px', justifyContent: 'center'}}>
+            Generate Full Report
+          </button>
+        </div>
+      `}
+      
+      <div className="card" style=${{flex: 1, display: 'flex', flexDirection: 'column'}}>
+        <div className="card-title">Recent Alerts</div>
+        <div style=${{flex: 1, overflowY: 'auto'}}>
+          ${latestAlerts.length === 0 ? html`
+            <div style=${{padding: '20px', textAlign: 'center', color: 'var(--text-muted)'}}>
+              No active alerts.
+            </div>
+          ` : latestAlerts.map(alert => html`
+            <div key=${alert.id} className=${`alert-item ${alert.level}`}>
+              <div className="alert-title">${alert.title}</div>
+              <div className="alert-msg">${alert.message}</div>
+              <div className="alert-time">${new Date(alert.triggered_at).toLocaleTimeString()}</div>
+              <div className="alert-actions">
+                <button 
+                  className="btn btn-outline" 
+                  style=${{padding: '4px 8px', fontSize: '11px'}}
+                  onClick=${() => api.ackAlert(alert.id)}
+                >
+                  Acknowledge
+                </button>
+              </div>
+            </div>
+          `)}
+        </div>
+      </div>
+    </div>
+  `;
+};
+
+// ── Views ──────────────────────────────────────────────────
+
+const DashboardView = () => {
+  return html`
+    <div className="page-grid">
+      <${SensorPanel} />
+      
+      <div style=${{display: 'flex', flexDirection: 'column', gap: '20px', overflowY: 'auto'}}>
+        <div className="metrics-row">
+          <div className="metric-card">
+            <div className="metric-label">Total Outflow</div>
+            <div className="metric-value">1,420</div>
+            <div className="metric-change down"><i className="fa-solid fa-arrow-down"></i> -2.4% vs yesterday</div>
+          </div>
+          <div className="metric-card">
+            <div className="metric-label">Precipitation (24h)</div>
+            <div className="metric-value">12.5mm</div>
+            <div className="metric-change up"><i className="fa-solid fa-arrow-up"></i> +4.1mm</div>
+          </div>
+          <div className="metric-card">
+            <div className="metric-label">System Uptime</div>
+            <div className="metric-value">99.9%</div>
+            <div className="metric-change neutral">Stable</div>
+          </div>
+          <div className="metric-card">
+            <div className="metric-label">Active Sensors</div>
+            <div className="metric-value">12/15</div>
+            <div className="metric-change up"><i className="fa-solid fa-triangle-exclamation"></i> 3 Warnings</div>
+          </div>
+        </div>
+        
+        <${DamLevelChart} />
+        <${RegionMap} />
+      </div>
+      
+      <${RightPanel} />
+    </div>
+  `;
+};
+
+const FloodView = () => {
+  const floodData = useStore(s => s.floodData);
+  const canvasRef = useRef(null);
+  const chartRef = useRef(null);
+
+  useEffect(() => {
+    api.fetchFloodPredictions();
+  }, []);
+
+  useEffect(() => {
+    if (!canvasRef.current || !floodData) return;
+    
+    if (chartRef.current) chartRef.current.destroy();
+
+    const ctx = canvasRef.current.getContext('2d');
+    chartRef.current = new Chart(ctx, {
+      type: 'bar',
+      data: {
+        labels: floodData.forecast.map(f => f.date.split('-').slice(1).join('-')),
+        datasets: [{
+          label: 'Flood Probability',
+          data: floodData.forecast.map(f => f.flood_probability * 100),
+          backgroundColor: floodData.forecast.map(f => {
+            if (f.flood_probability > 0.7) return 'rgba(239, 68, 68, 0.8)';
+            if (f.flood_probability > 0.4) return 'rgba(245, 158, 11, 0.8)';
+            return 'rgba(34, 197, 94, 0.8)';
+          }),
+          borderRadius: 4
+        }]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: { legend: { display: false } },
+        scales: {
+          y: { 
+            beginAtZero: true, max: 100,
+            title: { display: true, text: 'Probability (%)' }
+          }
+        }
+      }
+    });
+  }, [floodData]);
+
+  if (!floodData) return html`<div className="loading"><div className="spinner"></div></div>`;
+
+  return html`
+    <div className="page" style=${{maxWidth: '1200px', margin: '0 auto'}}>
+      <div className="page-header">
+        <div>
+          <h2>Flood Risk Prediction</h2>
+          <p style=${{color: 'var(--text-muted)'}}>Powered by Seq2Seq LSTM</p>
+        </div>
+        <div className="time-range">
+          <button className="time-btn active">7 Days</button>
+          <button className="time-btn">14 Days</button>
+        </div>
+      </div>
+
+      <div className="page-grid-2">
+        <div className="card chart-card">
+          <div className="card-title">7-Day Flood Probability</div>
+          <div className="chart-wrap">
+            <canvas ref=${canvasRef}></canvas>
+          </div>
+        </div>
+
+        <div className="card">
+          <div className="card-title">Risk Assessment Summary</div>
+          
+          <div className="risk-gauge">
+            <div className=${`gauge-value ${floodData.overall_risk}`}>
+              ${(floodData.max_probability * 100).toFixed(1)}%
+            </div>
+            <div className="gauge-label">Maximum Probability</div>
+          </div>
+
+          <div style=${{marginTop: '30px', borderTop: '1px solid var(--border)', paddingTop: '20px'}}>
+            <h4 style=${{marginBottom: '10px', fontSize: '13px'}}>Recommended Actions:</h4>
+            ${floodData.max_probability > 0.7 ? html`
+              <ul style=${{paddingLeft: '20px', color: 'var(--danger)', fontSize: '13px', lineHeight: 1.6}}>
+                <li>Activate emergency broadcast protocols immediately.</li>
+                <li>Prepare evacuation plans for Larache lowlands.</li>
+                <li>Dispatch ground teams to inspect primary dam structural integrity.</li>
+              </ul>
+            ` : floodData.max_probability > 0.4 ? html`
+              <ul style=${{paddingLeft: '20px', color: 'var(--warning)', fontSize: '13px', lineHeight: 1.6}}>
+                <li>Increase sensor polling frequency.</li>
+                <li>Notify regional staff of potential flooding.</li>
+                <li>Review emergency resource allocation.</li>
+              </ul>
+            ` : html`
+              <ul style=${{paddingLeft: '20px', color: 'var(--success)', fontSize: '13px', lineHeight: 1.6}}>
+                <li>Normal operations. Continue standard monitoring.</li>
+              </ul>
+            `}
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+};
+
+// ── App Shell ──────────────────────────────────────────────
+
+const App = () => {
+  const isConnected = useWebSocket();
+  const activeTab = useStore(s => s.activeTab);
+  
+  const renderView = () => {
+    switch(activeTab) {
+      case 'dashboard': return html`<${DashboardView} />`;
+      case 'flood': return html`<${FloodView} />`;
+      default: return html`
+        <div className="page" style=${{display: 'flex', alignItems: 'center', justifyContent: 'center'}}>
+          <h2 style=${{color: 'var(--text-muted)'}}>Module under construction</h2>
+        </div>
+      `;
+    }
+  };
+
+  return html`
+    <div className="app">
+      <${Sidebar} activeTab=${activeTab} setTab=${tab => store.setState({ activeTab: tab })} />
+      
+      <div className="main">
+        <${Topbar} isConnected=${isConnected} />
+        ${renderView()}
+      </div>
+    </div>
+  `;
+};
+
+// Mount
+try {
+  console.log("Mounting App...");
+  const rootElement = document.getElementById('root');
+  if (!rootElement) throw new Error("Root element not found");
+  const root = createRoot(rootElement);
+  root.render(html`<${App} />`);
+  console.log("App mounted successfully");
+} catch (error) {
+  console.error("Failed to mount React app:", error);
+  document.getElementById('root').innerHTML = `<div style="padding: 20px; color: red;">Failed to load application. Check console.</div>`;
+}
